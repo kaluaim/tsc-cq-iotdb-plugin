@@ -27,6 +27,7 @@ public class LocalUdfHarness {
         // for index UDTF, use "indexConf" instead of "queryConf"
         attrs.put("scope", "root.sg1.**");
         attrs.put("hdfs_uri", "hdfs://localhost:9000/user/kalnuaim");
+        attrs.put("hdfs_path", "/home/kalnuaim/hadoop/bin/hdfs");
         attrs.put("spark_submit", "/home/kalnuaim/spark/bin/spark-submit");
         attrs.put("spark_master", "local[*]");
 

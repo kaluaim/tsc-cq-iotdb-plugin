@@ -16,7 +16,6 @@
     <maven.compiler.target>1.8</maven.compiler.target>
 
     <iotdb.version>2.0.4</iotdb.version>
-    <hadoop.version>3.3.6</hadoop.version>
   </properties>
 
   <dependencies>
@@ -25,23 +24,6 @@
       <groupId>org.apache.iotdb</groupId>
       <artifactId>udf-api</artifactId>
       <version>${iotdb.version}</version>
-    </dependency>
-
-    <!-- Full Hadoop client (includes common, hdfs, net, etc.) -->
-    <dependency>
-      <groupId>org.apache.hadoop</groupId>
-      <artifactId>hadoop-client</artifactId>
-      <version>${hadoop.version}</version>
-    </dependency>
-    <dependency>
-      <groupId>org.apache.hadoop</groupId>
-      <artifactId>hadoop-common</artifactId>
-      <version>${hadoop.version}</version>
-    </dependency>
-    <dependency>
-      <groupId>org.apache.hadoop</groupId>
-      <artifactId>hadoop-hdfs</artifactId>
-      <version>${hadoop.version}</version>
     </dependency>
 
     <!-- SLF4J logging (used in Hadoop classes) -->
@@ -89,15 +71,8 @@
                     <exclude>META-INF/*.RSA</exclude>
                   </excludes>
                 </filter>
-                <filter>
-                  <artifact>org.apache.hadoop:hadoop-common</artifact>
-                  <includes>
-                    <include>org/apache/hadoop/**</include>
-                  </includes>
-                </filter>
               </filters>
               <transformers>
-                <!-- Needed for Hadoop's FS implementations -->
                 <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
               </transformers>
               <shadedArtifactAttached>true</shadedArtifactAttached>

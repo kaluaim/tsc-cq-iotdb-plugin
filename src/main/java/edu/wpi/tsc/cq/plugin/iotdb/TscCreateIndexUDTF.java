@@ -8,14 +8,10 @@ import org.apache.iotdb.udf.api.customizer.parameter.UDFParameterValidator;
 import org.apache.iotdb.udf.api.customizer.parameter.UDFParameters;
 import org.apache.iotdb.udf.api.customizer.strategy.MappableRowByRowAccessStrategy;
 import org.apache.iotdb.udf.api.type.Type;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
-import org.apache.hadoop.fs.FSDataOutputStream;
-import org.apache.hadoop.fs.FileSystem;
-import org.apache.hadoop.fs.Path;
-
-import java.io.BufferedReader;
-import java.io.InputStreamReader;
-import java.io.OutputStreamWriter;
+import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.Instant;
@@ -23,10 +19,13 @@ import java.util.*;
 import java.util.zip.GZIPOutputStream;
 
 public class TscCreateIndexUDTF implements UDTF {
+    private static final Logger logger = LoggerFactory.getLogger(TscCreateIndexUDTF.class);
+
 
     // --- required attrs ---
     private String scope;         // e.g., root.sg1 or root.sg1.d1
     private String hdfsUri;       // e.g., hdfs://localhost:9000 or hdfs://localhost:9000/user/kalnuaim/tsc_index
+    private String hdfsPath;      // e.g., /home/kalnuaim/hadoop/bin/hdfs
     private String sparkSubmit;   // e.g., /home/kalnuaim/spark/bin/spark-submit
     private String sparkMaster;   // e.g., local[*] / yarn / spark://host:7077
     private String sparkClass;    // optional --class
@@ -43,13 +42,16 @@ public class TscCreateIndexUDTF implements UDTF {
     private String keyHash;
     private volatile boolean fsInitialized = false;
 
-    private FileSystem hdfs;
-    private Path baseDir;         // base dir on HDFS where we write (derived from hdfsUri)
-    private Path tmpRunDir;       // ${base}/_tmp/tsc_<hash>/
-    private Path finalRunDir;     // ${base}/tsc_<hash>/
     private OutputStreamWriter rawOut;
     private long writtenRows = 0;
 
+    // --- global fields ---
+    private File localTmpRunDir;
+    private File localRawDir;
+    private File localMetaFile;
+
+
+    private String rawOutPath;
     @Override
     public void validate(UDFParameterValidator v) throws Exception {
         v.validateInputSeriesNumber(1, Integer.MAX_VALUE);
@@ -57,10 +59,11 @@ public class TscCreateIndexUDTF implements UDTF {
 
     @Override
     public void beforeStart(UDFParameters p, UDTFConfigurations c) throws Exception {
-        System.out.println("in beforestart");
+        logger.info("beforestart");
         // ---- read attrs (examples inline) ----
         scope       = mustGet(p, "scope");        // e.g. root.sg1.**
         hdfsUri     = mustGet(p, "hdfs_uri");     // e.g. hdfs://localhost:9000/user/kalnuaim/tsc_index  OR hdfs://localhost:9000
+        hdfsPath    = mustGet(p, "hdfs_path");    // e.g., /home/kalnuaim/hadoop/bin/hdfs
         sparkSubmit = mustGet(p, "spark_submit"); // e.g. /home/kalnuaim/spark/bin/spark-submit
         sparkMaster = mustGet(p, "spark_master"); // e.g. local[*]
         tscJar      = mustGet(p, "tsc_jar");      // e.g. /opt/tsc/tsc-tools.jar
@@ -86,16 +89,11 @@ public class TscCreateIndexUDTF implements UDTF {
 
     @Override
     public Object transform(Row row) throws Exception {
-        System.out.println("transform");
+        logger.info("transform");
         // lazy init HDFS + writers on the first actual data row (not in type inference)
         if (!fsInitialized) {
             initHdfsAndWriters(); // may no-op if already built
             fsInitialized = true;
-        }
-
-        // if meta exists (already built), we short-circuit
-        if (finalRunDir != null && hdfs != null && hdfs.exists(new Path(finalRunDir, "meta.json"))) {
-            return Boolean.FALSE;
         }
 
         final long t = row.getTime();
@@ -123,7 +121,7 @@ public class TscCreateIndexUDTF implements UDTF {
                     }
 
                     rawOut.write(line.toString());
-                    System.out.println(line.toString());
+                    logger.info(line.toString());
                     rawOut.write('\n');
                     writtenRows++;
                     if ((writtenRows % 10000) == 0) rawOut.flush();
@@ -133,36 +131,25 @@ public class TscCreateIndexUDTF implements UDTF {
                 break; // no more columns
             }
         }
-        return Boolean.FALSE;
+        return Boolean.TRUE;
     }
 
     @Override
     public void terminate(PointCollector collector) throws Exception {
-        System.out.println("terminate");
         if (rawOut != null) {
             try { rawOut.flush(); } catch (Exception ignore) {}
             try { rawOut.close(); } catch (Exception ignore) {}
         }
 
-        if (hdfs != null && tmpRunDir != null) {
-            // (1) Optionally run Spark to build the TSC index into tmpRunDir/index
-            if (runSpark) {
-                System.out.println();
-                runSparkJob();
-            }
 
-            // (2) Write metadata (in tmp)
-            writeMetadataHdfs();
-
-            // (3) Commit: _tmp → final (atomic rename)
-            Path parent = finalRunDir.getParent();
-            if (!hdfs.exists(parent)) hdfs.mkdirs(parent);
-            if (!hdfs.exists(finalRunDir)) {
-                hdfs.rename(tmpRunDir, finalRunDir);
-            } else {
-                try { hdfs.delete(tmpRunDir, true); } catch (Exception ignore) {}
-            }
+        if (runSpark) {
+            runSparkJob();
         }
+
+
+        writeMetadataLocal();
+        uploadToHdfs();
+
 
         if (debug) {
             collector.putBoolean(System.currentTimeMillis(), false);
@@ -172,50 +159,21 @@ public class TscCreateIndexUDTF implements UDTF {
     // ----------------- init & IO helpers -----------------
 
     private void initHdfsAndWriters() throws Exception {
-        final java.net.URI nnUri = java.net.URI.create(hdfsUri);
-
-        // Explicit conf (don’t rely on core-site.xml being on IoTDB’s classpath)
-        final org.apache.hadoop.conf.Configuration conf = new org.apache.hadoop.conf.Configuration(false);
-        conf.set("fs.defaultFS", hdfsUri);  // e.g., hdfs://localhost:9000
-       /* conf.set("fs.hdfs.impl", "org.apache.hadoop.hdfs.DistributedFileSystem");
-        conf.set("fs.AbstractFileSystem.hdfs.impl", "org.apache.hadoop.fs.Hdfs");
-        // harmless extras
-        conf.set("fs.file.impl", "org.apache.hadoop.fs.LocalFileSystem");
-        conf.set("fs.AbstractFileSystem.file.impl", "org.apache.hadoop.fs.local.LocalFs");*/
-
-        // 🔑 Make Hadoop use the UDF classloader so it can see shaded classes
-        final ClassLoader oldCl = Thread.currentThread().getContextClassLoader();
-        Thread.currentThread().setContextClassLoader(this.getClass().getClassLoader());
-        try {
-            hdfs = FileSystem.get(nnUri, conf);
-        } catch (Exception e) {
-            throw new RuntimeException("HDFS init failed: " + e, e);
-        } finally {
-            Thread.currentThread().setContextClassLoader(oldCl);
+        File base = new File("/tmp", "tsc_" + keyHash);
+        localTmpRunDir = new File(base, "raw");
+        if (!localTmpRunDir.exists() && !localTmpRunDir.mkdirs()) {
+            throw new RuntimeException("Failed to create local tmp dir: " + localTmpRunDir);
         }
 
-        // Choose base dir: if URI has a path, use it; otherwise default to /user/tsc_index
-        if (nnUri.getPath() == null || nnUri.getPath().isEmpty() || "/".equals(nnUri.getPath())) {
-            baseDir = new Path("/user/tsc_index");
-        } else {
-            baseDir = new Path(nnUri.getPath());
-        }
-        if (!hdfs.exists(baseDir)) hdfs.mkdirs(baseDir);
 
-        finalRunDir = new Path(baseDir, "tsc_" + keyHash + "/");
-        Path meta = new Path(finalRunDir, "meta.json");
-        if (hdfs.exists(meta)) {
-            // already built; leave hdfs/rawOut null to make transform() a no-op
-            return;
-        }
+        localRawDir = localTmpRunDir;
+        File rawOutFile = new File(localRawDir, "part-000.tsv.gz");
+        rawOutPath = rawOutFile.getAbsolutePath();
 
-        tmpRunDir = new Path(baseDir, "_tmp/tsc_" + keyHash + "/");
-        Path rawDir = new Path(tmpRunDir, "raw");
-        if (!hdfs.exists(rawDir)) hdfs.mkdirs(rawDir);
 
-        FSDataOutputStream fsOut = hdfs.create(new Path(rawDir, "part-000.tsv.gz"), true);
-        GZIPOutputStream gz = new GZIPOutputStream(fsOut, 1 << 16);
+        GZIPOutputStream gz = new GZIPOutputStream(new FileOutputStream(rawOutFile), 1 << 16);
         rawOut = new OutputStreamWriter(gz, StandardCharsets.UTF_8);
+
 
         // header
         rawOut.write("# scope=" + scope + "\n");
@@ -226,14 +184,16 @@ public class TscCreateIndexUDTF implements UDTF {
     }
 
     private void runSparkJob() throws java.io.IOException, InterruptedException {
-        final String inputDir  = new Path(tmpRunDir, "raw").toString();
-        final String outputDir = new Path(tmpRunDir, "index").toString();
+        final String inputDir  = hdfsUri + "/tsc_" + keyHash + "/raw";
+        final String outputDir = hdfsUri + "/tsc_" + keyHash + "/index";
 
         List<String> cmd = new ArrayList<>();
         cmd.add(sparkSubmit);
         cmd.add("--master"); cmd.add(sparkMaster);
         cmd.add("--conf");   cmd.add("spark.hadoop.fs.defaultFS=" + hdfsUri);
-        if (sparkClass != null && !sparkClass.isEmpty()) { cmd.add("--class"); cmd.add(sparkClass); }
+        if (sparkClass != null && !sparkClass.isEmpty()) {
+            cmd.add("--class"); cmd.add(sparkClass);
+        }
         cmd.add(tscJar);
         cmd.add("--input");  cmd.add(inputDir);
         cmd.add("--output"); cmd.add(outputDir);
@@ -241,23 +201,23 @@ public class TscCreateIndexUDTF implements UDTF {
 
         ProcessBuilder pb = new ProcessBuilder(cmd);
         pb.redirectErrorStream(true);
+
+        logger.info("Running Spark Job: " + String.join(" ", cmd));
+
         Process pr = pb.start();
         try (BufferedReader br = new BufferedReader(new InputStreamReader(pr.getInputStream(), StandardCharsets.UTF_8))) {
-            String line; int lines = 0;
-            while ((line = br.readLine()) != null && lines < 2000) { lines++; }
+            String line;
+            while ((line = br.readLine()) != null) {
+                logger.info("[spark] " + line);
+            }
         }
+
         int code = pr.waitFor();
-        if (code != 0) throw new RuntimeException("spark-submit exited with code " + code);
+        if (code != 0) {
+            throw new RuntimeException("spark-submit exited with code " + code);
+        }
     }
 
-    private void writeMetadataHdfs() throws java.io.IOException {
-        Map<String, Object> meta = buildMetaMap();
-        String json = toJson(meta);
-        Path metaPath = new Path(tmpRunDir, "meta.json");
-        try (FSDataOutputStream out = hdfs.create(metaPath, true)) {
-            out.write(json.getBytes(StandardCharsets.UTF_8));
-        }
-    }
 
     private Map<String, Object> buildMetaMap() {
         Map<String, Object> meta = new LinkedHashMap<>();
@@ -351,4 +311,48 @@ public class TscCreateIndexUDTF implements UDTF {
         sb.append('}');
         return sb.toString();
     }
+
+    private void writeMetadataLocal() throws IOException {
+        Map<String, Object> meta = buildMetaMap();
+        String json = toJson(meta);
+        localMetaFile = new File(localTmpRunDir.getParentFile(), "meta.json");
+        try (FileOutputStream out = new FileOutputStream(localMetaFile)) {
+            out.write(json.getBytes(StandardCharsets.UTF_8));
+        }
+    }
+
+
+    private void uploadToHdfs() throws IOException, InterruptedException {
+        logger.info("uploadToHdfs");
+        String tmpHdfsPath = hdfsUri + "/_tmp/tsc_" + keyHash;
+        String finalHdfsPath = hdfsUri + "/tsc_" + keyHash;
+
+        List<String[]> cmds = new ArrayList<>();
+        cmds.add(new String[]{hdfsPath, "dfs", "-mkdir", "-p", tmpHdfsPath + "/raw"});
+        cmds.add(new String[]{hdfsPath, "dfs", "-put", "-f", rawOutPath, tmpHdfsPath + "/raw/part-000.tsv.gz"});
+        cmds.add(new String[]{hdfsPath, "dfs", "-put", "-f", localMetaFile.getAbsolutePath(), tmpHdfsPath + "/meta.json"});
+        cmds.add(new String[]{hdfsPath, "dfs", "-mkdir", "-p", hdfsUri});
+        cmds.add(new String[]{hdfsPath, "dfs", "-mv", tmpHdfsPath, finalHdfsPath});
+
+        for (String[] cmd : cmds) {
+            logger.info("[hdfs] Running: " + String.join(" ", cmd));
+            ProcessBuilder pb = new ProcessBuilder(cmd);
+            pb.redirectErrorStream(true);
+            Process pr = pb.start();
+
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(pr.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    logger.info("[hdfs] " + line);
+                }
+            }
+
+            int exit = pr.waitFor();
+            if (exit != 0) {
+                System.err.println("[hdfs] Command failed with exit code " + exit + ": " + String.join(" ", cmd));
+                throw new IOException("Command failed: " + String.join(" ", cmd));
+            }
+        }
+    }
+
 }
