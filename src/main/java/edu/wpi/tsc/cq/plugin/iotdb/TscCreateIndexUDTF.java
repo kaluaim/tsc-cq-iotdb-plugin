@@ -55,7 +55,7 @@ public class TscCreateIndexUDTF implements UDTF {
         debug = Boolean.parseBoolean(p.getString("debug"));
         providedPaths = parsePaths(p.getString("paths"));
 
-        keyHash = sha256(canonicalKey(scope, providedPaths, tscJar, indexConf, udfVersion));
+        keyHash = sha256(canonicalKey(scope));
 
         initHdfsAndWriters();
 
@@ -132,7 +132,7 @@ public class TscCreateIndexUDTF implements UDTF {
 
     private void initHdfsAndWriters() throws Exception {
         logger.info("initHdfsAndWriters");
-        File base = new File("/tmp", "tsc_" + keyHash);
+        File base = new File("/tmp", "tsc_data_" + keyHash);
         localTmpRunDir = new File(base, "raw");
         if (!localTmpRunDir.exists() && !localTmpRunDir.mkdirs()) {
             throw new RuntimeException("Failed to create local tmp dir: " + localTmpRunDir);
@@ -154,8 +154,8 @@ public class TscCreateIndexUDTF implements UDTF {
     }
 
     private void runSparkJob() throws IOException, InterruptedException {
-        final String inputDir = hdfsUri + "/tsc_" + keyHash + "/raw";
-        final String outputDir = hdfsUri + "/tsc_" + keyHash + "/index";
+        final String inputDir = hdfsUri + "/tsc_data_" + keyHash + "/raw";
+        final String outputDir = hdfsUri + "/tsc_data_" + keyHash + "/index";
 
         List<String> cmd = new ArrayList<>();
         cmd.add(sparkSubmit);
@@ -187,7 +187,7 @@ public class TscCreateIndexUDTF implements UDTF {
 
     private void uploadToHdfs() throws IOException, InterruptedException {
         logger.info("uploadToHdfs()");
-        String hdfsFilePath = hdfsUri + "/tsc_" + keyHash;
+        String hdfsFilePath = hdfsUri + "/tsc_data_" + keyHash;
 
         List<String[]> cmds = Arrays.asList(
                 new String[]{hdfsPath, "dfs", "-mkdir", "-p", hdfsFilePath + "/raw"},
@@ -218,7 +218,7 @@ public class TscCreateIndexUDTF implements UDTF {
     }
 
     private void writeMetadataLocal() throws IOException {
-        File base = new File("/tmp", "tsc_" + keyHash);
+        File base = new File("/tmp", "tsc_data_" + keyHash);
         localTmpRunDir = new File(base, "raw");
 
         if (localTmpRunDir == null) {
@@ -261,18 +261,8 @@ public class TscCreateIndexUDTF implements UDTF {
         return list;
     }
 
-    private static String canonicalKey(String scope, List<String> paths, String tscJar, String indexConf, String udfVersion) throws Exception {
-        StringBuilder sb = new StringBuilder();
-        sb.append("scope=").append(scope).append('\n');
-        if (udfVersion != null) sb.append("udf=").append(udfVersion).append('\n');
-        sb.append("tscJar=").append(tscJar).append('\n');
-        sb.append("indexConf=").append(indexConf).append('\n');
-        if (paths != null && !paths.isEmpty()) {
-            List<String> cp = new ArrayList<>(paths);
-            Collections.sort(cp);
-            for (String pth : cp) sb.append("path=").append(pth).append('\n');
-        }
-        return sb.toString();
+    private static String canonicalKey(String scope) throws Exception {
+        return "scope=" + scope + '\n';
     }
 
     private static String sha256(String s) throws Exception {

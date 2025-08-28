@@ -16,14 +16,15 @@ public class LocalUdfHarness {
 
     public static void main(String[] args) throws Exception {
         // ---- choose which UDTF to test ----
-        UDTF udtf = new TscCreateIndexUDTF();   // use for index builder
-        //UDTF udtf = new TscCQueryUDTF();          // use for cquery
+//        UDTF udtf = new TscCreateIndexUDTF();   // use for index builder
+        UDTF udtf = new TscCQueryUDTF();          // use for cquery
 
         // ---- fake UDF parameters (mimic IoTDB) ----
         Map<String, String> attrs = new HashMap<>();
         attrs.put("tsc_jar",   "opt/tsc/tsc-tools.jar");
         attrs.put("dataset",  "vehicle_ds");
-        attrs.put("index_conf", "/opt/tsc/conf/query.conf");
+        attrs.put("index_conf", "/opt/tsc/conf/index.conf");
+        attrs.put("query_conf", "/opt/tsc/conf/query.conf");
         // for index UDTF, use "indexConf" instead of "queryConf"
         attrs.put("scope", "root.sg1.**");
         attrs.put("hdfs_uri", "hdfs://localhost:9000/user/kalnuaim");
